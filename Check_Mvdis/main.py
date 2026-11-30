@@ -60,7 +60,8 @@ from crawler_utils import (
 )
 from linebot.models import (
     FollowEvent, MessageEvent, TextMessage, TextSendMessage, LocationMessage, LocationAction,
-    PostbackEvent, QuickReply, QuickReplyButton, MessageAction, ImageSendMessage
+    PostbackEvent, QuickReply, QuickReplyButton, MessageAction, ImageSendMessage,
+    FlexSendMessage
 )
 from linebot.exceptions import LineBotApiError
 from dotenv import set_key
@@ -73,6 +74,7 @@ edit_car_sessions = {}
 ride_compare_sessions = {}
 flight_search_sessions = {}
 ai_analysis_cache = {}
+case_query_sessions = {}
 
 # 排程查罰單最多同時開啟 5 個 Selenium session；超出的任務會等待席位。
 SCHEDULE_CRAWLER_MAX_CONCURRENCY = 5
@@ -106,6 +108,149 @@ def build_vip_help_text():
         "VIP狀態\n\n"
         "只有管理員可以新增、修改、刪除 VIP。"
     )
+
+TAIPEI_1999_URL = "https://1999.gov.taipei/Front/Member/MbrCase/CaseNoValidate"
+
+def query_taipei_1999_case(case_no, case_hash_no, security_word):
+    """Validate a Taipei 1999 case using the administrator's current web session."""
+    cookie_header = os.getenv("TAIPEI_1999_COOKIE", "").strip()
+    if not cookie_header:
+        raise RuntimeError("尚未設定 TAIPEI_1999_COOKIE，請先更新 1999 網站 Cookie。")
+
+    headers = {
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Content-Type": "application/json; charset=UTF-8",
+        "Origin": "https://1999.gov.taipei",
+        "Referer": "https://1999.gov.taipei/Front/main",
+        "User-Agent": os.getenv(
+            "TAIPEI_1999_USER_AGENT",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/157 Safari/537.36",
+        ),
+        "X-Requested-With": "XMLHttpRequest",
+        "Cookie": cookie_header,
+    }
+    response = requests.post(
+        TAIPEI_1999_URL,
+        params={str(int(time.time() * 1000)): ""},
+        headers=headers,
+        json={
+            "caseNo": case_no,
+            "caseHashNo": case_hash_no,
+            "securityWord": security_word,
+        },
+        timeout=20,
+    )
+    response.raise_for_status()
+    try:
+        return response.json()
+    except ValueError:
+        return {"raw": response.text[:2000]}
+
+def format_case_result(result):
+    if not result:
+        return TextSendMessage(text="📭 案件查詢沒有回傳資料。")
+    if not isinstance(result, dict):
+        return TextSendMessage(text=f"✅ 案件查詢結果：{result}")
+
+    # 只呈現案件查詢需要的摘要，避免把原始回應及內部欄位完整曝光。
+    if isinstance(result.get("CaseProcessStatus"), dict):
+        process = result["CaseProcessStatus"]
+        result = {
+            "caseNo": result.get("CaseNo") or result.get("caseNo") or result.get("HashCaseNo", ""),
+            "status": process.get("Status") or process.get("StatusUS", ""),
+            "organization": process.get("ExeOrgUnit", ""),
+            "deadline": process.get("Deadline", ""),
+            "subject": "Uber申訴事件",
+        }
+    preferred = ("caseNo", "caseNumber", "status", "statusName", "message", "msg",
+                 "organization", "deadline", "subject", "title", "description", "createDate", "updateDate")
+    rows = []
+    for key in preferred:
+        value = result.get(key)
+        if value not in (None, "", [], {}):
+            rows.append((key, str(value)))
+    if not rows:
+        for key, value in list(result.items())[:6]:
+            if value not in (None, "", [], {}):
+                rows.append((str(key), str(value)[:180]))
+    labels = {
+        "caseNo": "案件編號", "caseNumber": "案件編號", "status": "狀態",
+        "statusName": "狀態", "message": "說明", "msg": "說明",
+        "subject": "主旨", "title": "標題", "description": "內容",
+        "createDate": "建立時間", "updateDate": "更新時間",
+        "organization": "承辦單位", "deadline": "期限",
+    }
+    contents = [{
+        "type": "box", "layout": "horizontal", "margin": "md",
+        "contents": [
+            {"type": "text", "text": labels.get(key, key), "size": "sm", "color": "#777777", "flex": 2},
+            {"type": "text", "text": value, "size": "sm", "color": "#222222", "wrap": True, "flex": 5},
+        ],
+    } for key, value in rows]
+    bubble = {
+        "type": "bubble", "size": "mega",
+        "header": {"type": "box", "layout": "vertical", "backgroundColor": "#1F4E79", "paddingAll": "lg",
+                    "contents": [{"type": "text", "text": "1999 案件查詢", "color": "#FFFFFF", "weight": "bold", "size": "lg"}]},
+        "body": {"type": "box", "layout": "vertical", "paddingAll": "lg",
+                 "contents": contents or [{"type": "text", "text": "查詢完成，但沒有可顯示的案件摘要。", "wrap": True}]},
+    }
+    return FlexSendMessage(alt_text="1999 案件查詢結果", contents=bubble)
+
+def handle_case_query_text(user_id, msg, reply_token):
+    session = case_query_sessions.get(user_id)
+    if not session:
+        return False
+    step = session["step"]
+    if msg == "取消":
+        case_query_sessions.pop(user_id, None)
+        line_bot_api.reply_message(reply_token, TextSendMessage(text="🚫 已取消案件查詢。"))
+        return True
+    if step == "case_no":
+        session["case_no"] = msg
+        session["step"] = "case_hash"
+        line_bot_api.reply_message(reply_token, TextSendMessage(text="請輸入案件驗證碼（caseHashNo）："))
+    elif step == "case_hash":
+        session["case_hash"] = msg
+        session["step"] = "security_word"
+        line_bot_api.reply_message(reply_token, TextSendMessage(text="請輸入圖片驗證碼："))
+    elif step == "security_word":
+        try:
+            result = query_taipei_1999_case(session["case_no"], session["case_hash"], msg)
+            line_bot_api.reply_message(reply_token, format_case_result(result))
+        except Exception as exc:
+            print(f"❌ 1999 案件查詢失敗: {exc}")
+            line_bot_api.reply_message(reply_token, TextSendMessage(text=f"❌ 案件查詢失敗：{exc}"))
+        finally:
+            case_query_sessions.pop(user_id, None)
+    return True
+
+case_daily_last_run = None
+
+def case_daily_push_worker():
+    """Push the fixed administrator case once per Taipei day at 08:00."""
+    global case_daily_last_run
+    while True:
+        now = datetime.datetime.utcnow() + datetime.timedelta(hours=8)
+        today = now.strftime("%Y-%m-%d")
+        if now.hour == 8 and case_daily_last_run != today:
+            case_daily_last_run = today
+            case_no = os.getenv("TAIPEI_1999_CASE_NO", "").strip()
+            case_hash = os.getenv("TAIPEI_1999_CASE_HASH_NO", "").strip()
+            security_word = os.getenv("TAIPEI_1999_SECURITY_WORD", "").strip()
+            try:
+                if not all((case_no, case_hash, security_word)):
+                    raise RuntimeError("案件編號、案件驗證碼或圖片驗證碼尚未設定")
+                result = query_taipei_1999_case(case_no, case_hash, security_word)
+                line_bot_api.push_message(ADMIN_UUID, format_case_result(result))
+            except Exception as exc:
+                print(f"❌ 每日 1999 案件推播失敗: {exc}")
+                try:
+                    line_bot_api.push_message(ADMIN_UUID, TextSendMessage(text=f"❌ 每日案件查詢失敗：{exc}"))
+                except Exception as push_exc:
+                    print(f"❌ 案件錯誤通知推播失敗: {push_exc}")
+        time.sleep(30)
+
+threading.Thread(target=case_daily_push_worker, daemon=True).start()
 
 def handle_vip_command(user_id, msg, reply_token):
     if msg in ("VIP", "VIP管理", "VIP幫助"):
@@ -1971,6 +2116,29 @@ def handle_text(event):
         return
 
     if handle_vip_command(user_id, msg, event.reply_token):
+        return
+
+    # 1999 案件查詢僅限管理員使用，資料以三步驟輸入，避免把案件驗證資料寫死。
+    if compact_msg in ("查詢案件", "1999查詢案件"):
+        if not is_admin_user(user_id):
+            line_bot_api.reply_message(event.reply_token, TextSendMessage(text="❌ 此功能僅限管理員使用。"))
+            return
+        case_no = os.getenv("TAIPEI_1999_CASE_NO", "").strip()
+        case_hash = os.getenv("TAIPEI_1999_CASE_HASH_NO", "").strip()
+        security_word = os.getenv("TAIPEI_1999_SECURITY_WORD", "").strip()
+        if not all((case_no, case_hash, security_word)):
+            line_bot_api.reply_message(event.reply_token, TextSendMessage(text="❌ 固定案件資料尚未設定，請聯絡管理員更新設定。"))
+            return
+        try:
+            send_loading_animation(user_id, duration=30)
+            result = query_taipei_1999_case(case_no, case_hash, security_word)
+            line_bot_api.reply_message(event.reply_token, format_case_result(result))
+        except Exception as exc:
+            print(f"❌ 1999 案件查詢失敗: {exc}")
+            line_bot_api.reply_message(event.reply_token, TextSendMessage(text=f"❌ 案件查詢失敗：{exc}"))
+        return
+
+    if is_admin_user(user_id) and handle_case_query_text(user_id, msg, event.reply_token):
         return
 
     # 1. 中斷流程

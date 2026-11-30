@@ -105,7 +105,7 @@ def upload_to_imgbb(base64_str):
     payload = {
         "key": IMGBB_API_KEY,
         "image": base64_str,
-        "expiration": 604800  # 圖片保留 7 天
+        "expiration": 2592000  # 圖片保留 7 天
     }
     try:
         response = requests.post(url, data=payload, timeout=15)
